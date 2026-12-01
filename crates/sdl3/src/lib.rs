@@ -3,6 +3,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
+mod cocoa;
 pub mod compositor;
 pub mod desktop;
 #[cfg(any(test, feature = "test-support"))]
@@ -372,6 +374,7 @@ struct Api {
     SDL_GetSystemTheme: Option<unsafe extern "C" fn() -> c_int>,
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
+    SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -620,6 +623,7 @@ fn api() -> Option<&'static Api> {
             SDL_GetSystemTheme,
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
+            SDL_GetGlobalProperties,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -5486,14 +5490,17 @@ pub mod video {
         hot_y: i32,
         shown: (i32, i32),
     ) -> Option<Cursor> {
-        if pixels.len() != (width as usize) * (height as usize) * 4 {
+        if width <= 0 || height <= 0 || pixels.len() != (width as usize) * (height as usize) * 4 {
             return None;
         }
         let api = api()?;
         let (create, destroy) = (api.SDL_CreateColorCursor?, api.SDL_DestroySurface?);
         let from = api.SDL_CreateSurfaceFrom?;
-        // Borrowed rather than copied, as in `set_window_icon`.
-        let mut pixels = pixels.to_vec();
+        // Mutter 50 shows no cursor surface past roughly 48 logical pixels on
+        // a fractionally scaled output; programs often pad small cursors far
+        // beyond that, so the padding goes and the visible cursor stays.
+        let (width, height, mut pixels, (hot_x, hot_y)) =
+            crop_cursor(width as usize, height as usize, pixels, (hot_x, hot_y));
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -5529,6 +5536,65 @@ pub mod video {
         }
         crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, (hot_x, hot_y));
         Some(cursor)
+    }
+
+    /// The smallest part of a `width * height` RGBA cursor that holds every
+    /// pixel with any alpha and its point, with the point moved to match. The
+    /// cursor looks and points exactly as before; only its transparent
+    /// margin is gone.
+    fn crop_cursor(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        (hot_x, hot_y): (i32, i32),
+    ) -> (i32, i32, Vec<u8>, (i32, i32)) {
+        // SDL clamps the point into the image itself; clamping first keeps it
+        // inside the cropped one.
+        let hot = (
+            hot_x.clamp(0, width as i32 - 1) as usize,
+            hot_y.clamp(0, height as i32 - 1) as usize,
+        );
+        let (mut left, mut top, mut right, mut bottom) = (hot.0, hot.1, hot.0, hot.1);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] != 0 {
+                let (x, y) = (index % width, index / width);
+                (left, right) = (left.min(x), right.max(x));
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        let (cropped_width, cropped_height) = (right - left + 1, bottom - top + 1);
+        let mut cropped = Vec::with_capacity(cropped_width * cropped_height * 4);
+        for y in top..=bottom {
+            let row = (y * width + left) * 4;
+            cropped.extend_from_slice(&pixels[row..row + cropped_width * 4]);
+        }
+        let hot = ((hot.0 - left) as i32, (hot.1 - top) as i32);
+        (cropped_width as i32, cropped_height as i32, cropped, hot)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_keeps_visible_pixels_and_point() {
+        let (width, height) = (8, 6);
+        let mut pixels = vec![0u8; width * height * 4];
+        let mut paint = |x: usize, y: usize, rgba: [u8; 4]| {
+            pixels[(y * width + x) * 4..][..4].copy_from_slice(&rgba)
+        };
+        paint(5, 3, [1, 2, 3, 255]);
+        paint(6, 4, [4, 5, 6, 1]);
+        let (w, h, cropped, hot) = crop_cursor(width, height, &pixels, (4, 2));
+        assert_eq!((w, h, hot), (3, 3, (0, 0)));
+        assert_eq!(&cropped[(3 + 1) * 4..][..4], &[1, 2, 3, 255]);
+        assert_eq!(&cropped[(2 * 3 + 2) * 4..][..4], &[4, 5, 6, 1]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_of_blank_cursor_is_its_point() {
+        let pixels = vec![0u8; 16 * 16 * 4];
+        let (w, h, cropped, hot) = crop_cursor(16, 16, &pixels, (40, 3));
+        assert_eq!((w, h, hot), (1, 1, (0, 0)));
+        assert_eq!(cropped, [0, 0, 0, 0]);
     }
 
     /// `SDL_SystemCursor`, for [`create_system_cursor`].
@@ -5864,6 +5930,29 @@ pub mod video {
         false
     }
 
+    /// The X11 window behind an SDL window, as the window manager names it.
+    pub fn x11_window_id(window: Window) -> Option<u64> {
+        x11_native_window(window).map(|(_, handle)| handle)
+    }
+
+    /// SDL's `wl_display`, once video is up on Wayland.
+    pub fn wayland_display() -> Option<*mut c_void> {
+        if !is_wayland() {
+            return None;
+        }
+        let api = api()?;
+        let (globals, get) = (api.SDL_GetGlobalProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: takes nothing, and a property name SDL documents.
+        let display = unsafe {
+            get(
+                globals(),
+                c"SDL.video.wayland.wl_display".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!display.is_null()).then_some(display)
+    }
+
     /// A window's `wl_display` and `wl_surface`, on Wayland.
     pub fn wayland_surface(window: Window) -> Option<(*mut c_void, *mut c_void)> {
         // The surface behind a window on the desktop is never shown.
@@ -5889,6 +5978,39 @@ pub mod video {
             )
         };
         (!display.is_null() && !surface.is_null()).then_some((display, surface))
+    }
+
+    /// A window's `NSWindow`, on macOS.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cocoa_window(window: Window) -> Option<*mut c_void> {
+        // The window behind a window on the desktop is never shown.
+        if crate::desktop::owns(window) {
+            return None;
+        }
+        let api = api()?;
+        let (props, get) = (api.SDL_GetWindowProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: a window from SDL, and a property name SDL documents.
+        let ns_window = unsafe {
+            get(
+                props(window),
+                c"SDL.window.cocoa.window".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!ns_window.is_null()).then_some(ns_window)
+    }
+
+    /// Have the host's window server round `window`'s corners to `radius`
+    /// points, or square them for 0, without its pixels needing alpha. False
+    /// where the host cannot.
+    pub fn round_corners(window: Window, radius: f64) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::cocoa::round_corners(window, radius);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, radius);
+            false
+        }
     }
 
     /// `SDL_SystemTheme`.

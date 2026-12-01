@@ -7,6 +7,7 @@ pub mod info;
 pub mod kern;
 pub mod local;
 pub mod msg;
+mod ool;
 pub mod remote;
 pub mod senders;
 pub mod service;
@@ -143,6 +144,7 @@ exports::exports! {
         "thread_suspend" => thread::thread_suspend,
         "thread_resume" => thread::thread_resume,
         "thread_get_state" => thread::thread_get_state,
+        "thread_get_register_pointer_values" => thread::thread_get_register_pointer_values,
         "thread_set_state" => thread::thread_set_state,
         "thread_abort" | "thread_abort_safely" => thread::thread_abort,
         "thread_policy_set" => thread::thread_policy_set,
@@ -194,6 +196,8 @@ exports::exports! {
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
 
         "mach_msg" => msg::mach_msg,
+        "mach_msg_send" => msg::mach_msg_send,
+        "mach_msg_receive" => msg::mach_msg_receive,
         "mach_msg_overwrite" => msg::mach_msg_overwrite,
         "mach_msg_destroy" => msg::mach_msg_destroy,
         "mig_get_reply_port" => msg::mig_get_reply_port,
@@ -204,6 +208,7 @@ exports::exports! {
         "bootstrap_look_up" => bootstrap::bootstrap_look_up,
         "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
         "bootstrap_register" => bootstrap::bootstrap_register,
+        "bootstrap_register2" => bootstrap::bootstrap_register2,
         "bootstrap_parent" => bootstrap::bootstrap_parent,
 
         "semaphore_create" => sync::semaphore_create,
